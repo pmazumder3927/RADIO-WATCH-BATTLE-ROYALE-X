@@ -1,0 +1,387 @@
+/**
+ * @file      main.cpp
+ * @author    Tamagotchi Accelerometer Pet
+ * @license   MIT
+ * @date      2025-01-15
+ * @brief     A simple tamagotchi pet - a circle with spikes that react to accelerometer movements
+ */
+
+#include <LilyGoLib.h>
+#include <LV_Helper.h>
+#include <math.h>
+
+// Constants
+static const int CENTER_X = 120;
+static const int CENTER_Y = 120;
+static const int BASE_RADIUS = 40;
+static const int MAX_SPIKE_LENGTH = 30;
+static const int NUM_SPIKES = 16;
+static const int TARGET_RADIUS = 55;
+static const float TARGET_TOLERANCE = 0.5f; // ~28 degrees (increased from 0.3f)
+
+// UI elements
+static lv_obj_t *container;
+static lv_obj_t *circle;
+static lv_obj_t *spike_lines[NUM_SPIKES];
+static lv_obj_t *pulse_circle;
+static lv_obj_t *target_arc;
+static lv_obj_t *score_label;
+static lv_obj_t *streak_label;
+
+// Spike points array for each line
+static lv_point_precise_t spike_points[NUM_SPIKES][2];
+
+// Accelerometer data
+static int16_t accelX = 0, accelY = 0, accelZ = 0;
+static float smoothX = 0, smoothY = 0, smoothZ = 0;
+static const float SMOOTH_FACTOR = 0.15f;
+
+// Game state
+static float targetAngle = 0;
+static int score = 0;
+static int streak = 0;
+static bool targetHit = false;
+static uint32_t lastTargetTime = 0;
+static uint32_t successAnimTime = 0;
+
+// Styles
+static lv_style_t style_spike;
+static lv_style_t style_spike_active;
+static lv_style_t style_circle;
+static lv_style_t style_pulse;
+static lv_style_t style_target;
+static lv_style_t style_target_hit;
+
+// Generate a new random target angle
+void generateNewTarget() {
+    // Generate angle in [0, 2*PI) range
+    targetAngle = ((float)random(0, 360) / 180.0f) * PI;
+    targetHit = false;
+    lastTargetTime = millis();
+    
+    // Update target arc position
+    // Our coordinate system: 0° at top (12 o'clock), counter-clockwise
+    // LVGL arc: 0° at 3 o'clock, clockwise
+    // Convert our angle to LVGL's system
+    float targetDegrees = (targetAngle * 180.0f / PI);
+    
+    // Convert from our system (0° at top, CCW) to LVGL (0° at right, CW)
+    // Our 0° = LVGL 270°, Our 90° = LVGL 180°, etc.
+    float lvglAngle = 270 - targetDegrees;
+    if (lvglAngle < 0) lvglAngle += 360;
+    
+    lv_arc_set_start_angle(target_arc, lvglAngle - 15);
+    lv_arc_set_end_angle(target_arc, lvglAngle + 15);
+    
+    Serial.print("New target generated at angle: ");
+    Serial.print(targetAngle * 180 / PI);
+    Serial.print("° (LVGL: ");
+    Serial.print(lvglAngle);
+    Serial.println("°)");
+}
+
+// Check if current spike direction matches target
+bool checkTargetHit(float currentAngle) {
+    // Both angles should be in [0, 2*PI) range
+    Serial.print("Current angle: ");
+    Serial.print(currentAngle * 180 / PI);
+    Serial.print("°, Target angle: ");
+    Serial.print(targetAngle * 180 / PI);
+    Serial.println("°");
+    float diff = abs(currentAngle - targetAngle);
+    
+    // Handle angle wrap-around
+    if (diff > PI) {
+        diff = 2 * PI - diff;
+    }
+    
+    return diff < TARGET_TOLERANCE;
+}
+
+// Calculate spike length based on accelerometer direction
+float calculateSpikeLength(int spikeIndex, float ax, float ay, float *mainAngle) {
+    // Calculate the angle of this spike (0° at 3 o'clock, counter-clockwise)
+    float spikeAngle = (spikeIndex * 2 * PI) / NUM_SPIKES;
+    
+    // Calculate the direction of acceleration
+    float accelMagnitude = sqrt(ax * ax + ay * ay);
+    if (accelMagnitude < 100) return 0; // No significant movement
+    
+    // Calculate acceleration angle
+    // When tilting right, ax is positive, when tilting down, ay is positive
+    // We want spikes to extend in the direction of tilt
+    float accelAngle = atan2(ay, ax);
+    
+    // Adjust so that tilting the device "up" (away from user) extends the top spike
+    // This requires a -90 degree rotation
+    accelAngle = accelAngle - PI/2;
+    
+    // Normalize angle to [0, 2*PI)
+    while (accelAngle < 0) accelAngle += 2 * PI;
+    while (accelAngle >= 2 * PI) accelAngle -= 2 * PI;
+    
+    // Store the main angle for target checking
+    if (mainAngle) *mainAngle = accelAngle;
+    
+    // Calculate how aligned this spike is with the acceleration direction
+    float alignment = cos(spikeAngle - accelAngle);
+    
+    // Map alignment to spike length (positive alignment = longer spike)
+    float normalizedMagnitude = min(accelMagnitude / 1000.0f, 1.0f);
+    float spikeLength = MAX_SPIKE_LENGTH * normalizedMagnitude * max(0.0f, alignment);
+    
+    return spikeLength;
+}
+
+// Update spike positions and check for target hit
+void updateSpikes() {
+    float mainAngle = 0;
+    float maxSpikeLength = 0;
+    int maxSpikeIndex = -1;  // Track which spike is longest
+    
+    for (int i = 0; i < NUM_SPIKES; i++) {
+        float angle = (i * 2 * PI) / NUM_SPIKES;
+        float spikeLength = calculateSpikeLength(i, smoothX, smoothY, (i == 0) ? &mainAngle : NULL);
+        
+        // Track the longest spike
+        if (spikeLength > maxSpikeLength) {
+            maxSpikeLength = spikeLength;
+            maxSpikeIndex = i;
+        }
+        
+        // Update spike endpoints
+        spike_points[i][0].x = CENTER_X + BASE_RADIUS * cos(angle);
+        spike_points[i][0].y = CENTER_Y + BASE_RADIUS * sin(angle);
+        spike_points[i][1].x = CENTER_X + (BASE_RADIUS + spikeLength) * cos(angle);
+        spike_points[i][1].y = CENTER_Y + (BASE_RADIUS + spikeLength) * sin(angle);
+        
+        // Update the line points
+        lv_line_set_points(spike_lines[i], spike_points[i], 2);
+        
+        // Show/hide spike based on length
+        if (spikeLength > 2) {
+            lv_obj_clear_flag(spike_lines[i], LV_OBJ_FLAG_HIDDEN);
+            
+            // Check if this spike is near the target
+            float spikeDiff = abs(angle - targetAngle);
+            // Handle wrap-around
+            if (spikeDiff > PI) spikeDiff = 2 * PI - spikeDiff;
+            
+            if (spikeDiff < TARGET_TOLERANCE && spikeLength > 15) {
+                // Use active style for spikes near target
+                lv_obj_add_style(spike_lines[i], &style_spike_active, 0);
+            } else {
+                lv_obj_remove_style(spike_lines[i], &style_spike_active, 0);
+            }
+        } else {
+            lv_obj_add_flag(spike_lines[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    
+    // Check for target hit using the longest spike's angle
+    if (maxSpikeIndex >= 0 && !targetHit) {
+        // convert max spike index to angle
+        // must reverse order so that 0 index is at 12 o'clock and it increments counter-clockwise
+        float longestSpikeAngle = ((NUM_SPIKES - maxSpikeIndex) * 2 * PI) / NUM_SPIKES;
+        // visualization offset
+        longestSpikeAngle = longestSpikeAngle - PI/2;
+        
+        // Debug: show acceleration direction periodically
+        static uint32_t lastDebugTime = 0;
+        if (millis() - lastDebugTime > 1000 && maxSpikeLength > 10) {
+            Serial.print("Accel angle: ");
+            Serial.print(mainAngle * 180 / PI);
+            Serial.print("°, Longest spike at: ");
+            Serial.print(longestSpikeAngle * 180 / PI);
+            Serial.print("°, Target at: ");
+            Serial.print(targetAngle * 180 / PI);
+            Serial.println("°");
+            lastDebugTime = millis();
+        }
+        
+        if (checkTargetHit(longestSpikeAngle)) {
+            targetHit = true;
+            successAnimTime = millis();
+            score++;
+            streak++;
+            
+            // Debug output
+            Serial.print("Target hit! Score: ");
+            Serial.print(score);
+            Serial.print(", Target angle: ");
+            Serial.print(targetAngle * 180 / PI);
+            Serial.print("°, Spike angle: ");
+            Serial.println(longestSpikeAngle * 180 / PI);
+            
+            // Vibrate on success (if available)
+            // Note: Not all T-Watch models have vibration
+            // instance.drv.setWaveform(0, 1);  // Strong click effect
+            // instance.drv.run();
+            
+            // Update score display
+            lv_label_set_text_fmt(score_label, "Score: %d", score);
+            lv_label_set_text_fmt(streak_label, "Streak: %d", streak);
+            
+            // Flash target arc
+            lv_obj_add_style(target_arc, &style_target_hit, LV_PART_INDICATOR);
+            
+            // Generate new target after a short delay
+            lv_timer_create([](lv_timer_t *timer) {
+                lv_obj_remove_style(target_arc, &style_target_hit, LV_PART_INDICATOR);
+                generateNewTarget();
+                lv_timer_del(timer);
+            }, 500, NULL);
+        }
+    }
+    
+    // Reset streak if no movement for too long
+    if (millis() - lastTargetTime > 5000 && maxSpikeLength < 5) {
+        if (streak > 0) {
+            streak = 0;
+            lv_label_set_text_fmt(streak_label, "Streak: %d", streak);
+        }
+    }
+    
+    // Update pulse effect based on Z-axis or success
+    if (abs(smoothZ) > 500 || (millis() - successAnimTime < 300)) {
+        lv_obj_clear_flag(pulse_circle, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(pulse_circle, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+// Timer callback for updating the pet
+static void pet_update_timer_cb(lv_timer_t *timer) {
+    // Read accelerometer data
+    instance.sensor.getAccelerometer(accelX, accelY, accelZ);
+    
+    // Smooth the accelerometer values
+    smoothX = smoothX * (1 - SMOOTH_FACTOR) + accelX * SMOOTH_FACTOR;
+    smoothY = smoothY * (1 - SMOOTH_FACTOR) + accelY * SMOOTH_FACTOR;
+    smoothZ = smoothZ * (1 - SMOOTH_FACTOR) + accelZ * SMOOTH_FACTOR;
+    
+    // Update spike positions
+    updateSpikes();
+}
+
+void setup() {
+    Serial.begin(115200);
+    Serial.println("Tamagotchi Accelerometer Pet Starting...");
+    
+    // Initialize the LilyGoLib instance
+    instance.begin();
+    
+    // Initialize LVGL helper
+    beginLvglHelper(instance);
+    
+    // Configure and enable accelerometer
+    instance.sensor.configAccelerometer();
+    instance.sensor.enableAccelerometer();
+    
+    // Create container
+    container = lv_obj_create(lv_scr_act());
+    lv_obj_set_size(container, 240, 240);
+    lv_obj_center(container);
+    lv_obj_set_style_bg_color(container, lv_color_black(), 0);
+    lv_obj_set_style_border_width(container, 0, 0);
+    lv_obj_set_style_pad_all(container, 0, 0);
+    
+    // Initialize spike styles
+    lv_style_init(&style_spike);
+    lv_style_set_line_width(&style_spike, 2);
+    lv_style_set_line_color(&style_spike, lv_color_hex(0x00FF00)); // Green
+    lv_style_set_line_rounded(&style_spike, true);
+    
+    lv_style_init(&style_spike_active);
+    lv_style_set_line_width(&style_spike_active, 4);
+    lv_style_set_line_color(&style_spike_active, lv_color_hex(0x00FFFF)); // Cyan when near target
+    
+    // Create spike lines
+    for (int i = 0; i < NUM_SPIKES; i++) {
+        spike_lines[i] = lv_line_create(container);
+        lv_obj_add_style(spike_lines[i], &style_spike, 0);
+        lv_obj_add_flag(spike_lines[i], LV_OBJ_FLAG_HIDDEN); // Initially hidden
+    }
+    
+    // Create target arc
+    lv_style_init(&style_target);
+    lv_style_set_arc_width(&style_target, 8);
+    lv_style_set_arc_color(&style_target, lv_color_hex(0xFFAA00)); // Orange
+    
+    lv_style_init(&style_target_hit);
+    lv_style_set_arc_width(&style_target_hit, 12);
+    lv_style_set_arc_color(&style_target_hit, lv_color_hex(0xFFFF00)); // Yellow flash
+    
+    target_arc = lv_arc_create(container);
+    lv_obj_set_size(target_arc, (BASE_RADIUS + MAX_SPIKE_LENGTH + 10) * 2, (BASE_RADIUS + MAX_SPIKE_LENGTH + 10) * 2);
+    lv_obj_center(target_arc);
+    lv_obj_remove_style(target_arc, NULL, LV_PART_KNOB);
+    lv_obj_clear_flag(target_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_style(target_arc, &style_target, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_opa(target_arc, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_arc_set_bg_angles(target_arc, 0, 360);  // Ensure full circle background
+    
+    // Create main circle using arc
+    lv_style_init(&style_circle);
+    lv_style_set_arc_width(&style_circle, BASE_RADIUS * 2);
+    lv_style_set_arc_color(&style_circle, lv_color_hex(0x00FFFF)); // Cyan
+    
+    circle = lv_arc_create(container);
+    lv_obj_set_size(circle, BASE_RADIUS * 2, BASE_RADIUS * 2);
+    lv_obj_center(circle);
+    lv_arc_set_bg_angles(circle, 0, 360);
+    lv_arc_set_value(circle, 100);
+    lv_obj_remove_style(circle, NULL, LV_PART_KNOB);
+    lv_obj_clear_flag(circle, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_style(circle, &style_circle, LV_PART_INDICATOR);
+    
+    // Create pulse circle
+    lv_style_init(&style_pulse);
+    lv_style_set_arc_width(&style_pulse, 4);
+    lv_style_set_arc_color(&style_pulse, lv_color_hex(0xFF00FF)); // Magenta
+    
+    pulse_circle = lv_arc_create(container);
+    lv_obj_set_size(pulse_circle, (BASE_RADIUS - 10) * 2, (BASE_RADIUS - 10) * 2);
+    lv_obj_center(pulse_circle);
+    lv_arc_set_bg_angles(pulse_circle, 0, 360);
+    lv_arc_set_value(pulse_circle, 100);
+    lv_obj_remove_style(pulse_circle, NULL, LV_PART_KNOB);
+    lv_obj_clear_flag(pulse_circle, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_style(pulse_circle, &style_pulse, LV_PART_INDICATOR);
+    lv_obj_add_flag(pulse_circle, LV_OBJ_FLAG_HIDDEN); // Initially hidden
+    
+    // Create score labels
+    score_label = lv_label_create(lv_scr_act());
+    lv_label_set_text(score_label, "Score: 0");
+    lv_obj_align(score_label, LV_ALIGN_TOP_LEFT, 10, 10);
+    lv_obj_set_style_text_color(score_label, lv_color_white(), 0);
+    
+    streak_label = lv_label_create(lv_scr_act());
+    lv_label_set_text(streak_label, "Streak: 0");
+    lv_obj_align(streak_label, LV_ALIGN_TOP_RIGHT, -10, 10);
+    lv_obj_set_style_text_color(streak_label, lv_color_white(), 0);
+    
+    // Instructions
+    lv_obj_t *instructions = lv_label_create(lv_scr_act());
+    lv_label_set_text(instructions, "Tilt to match the target!");
+    lv_obj_align(instructions, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_obj_set_style_text_color(instructions, lv_color_hex(0x888888), 0);
+    lv_obj_set_style_text_font(instructions, &lv_font_montserrat_12, 0);
+    
+    // Set brightness to maximum
+    instance.setBrightness(DEVICE_MAX_BRIGHTNESS_LEVEL);
+    
+    // Initialize first target
+    generateNewTarget();
+    
+    // Create update timer (30 FPS)
+    lv_timer_create(pet_update_timer_cb, 33, NULL);
+    
+    Serial.println("Setup complete! Tilt to match the orange target!");
+}
+
+void loop() {
+    instance.loop();
+    lv_task_handler();
+    delay(5);
+}
